@@ -85,13 +85,17 @@ const browserObjectUrls: ObjectUrls = {
 }
 
 /**
- * Blob URLs for one document's images, cached per relative path. Switching
- * documents revokes every URL. `retainOnly` revokes the URLs a new render no
- * longer uses. Failed reads are not cached, so an image added later shows up
- * on the next render.
+ * One document's images, cached per relative path: the file's bytes as a
+ * `Blob` (`read`, used by exports) and a blob URL for it (`resolve`, used by
+ * on-screen previews). Each file is read at most once while it stays cached.
+ * Switching documents revokes every URL and drops every cached file.
+ * `retainOnly` revokes the URLs a new render no longer uses and drops those
+ * files. Failed reads are not cached, so an image added later shows up on the
+ * next render.
  */
 export type LocalImageStore = {
   setDocument: (docPath: string | null) => void
+  read: (relPath: string) => Promise<Blob | null>
   resolve: (relPath: string) => Promise<string | null>
   retainOnly: (urls: Iterable<string>) => void
   isLive: (url: string) => boolean
@@ -100,19 +104,38 @@ export type LocalImageStore = {
 }
 
 export function createLocalImageStore(
-  read: ImageReader = readDocumentImage,
+  readFile: ImageReader = readDocumentImage,
   objectUrls: ObjectUrls = browserObjectUrls,
 ): LocalImageStore {
   let docPath: string | null = null
   let generation = 0
-  const pending = new Map<string, Promise<string | null>>()
+  const files = new Map<string, Promise<Blob | null>>() // relPath -> bytes
+  const pending = new Map<string, Promise<string | null>>() // relPath -> url
   const live = new Map<string, string>() // url -> relPath
 
   const revokeAll = () => {
     for (const url of live.keys()) objectUrls.revoke(url)
     live.clear()
     pending.clear()
+    files.clear()
     generation++
+  }
+
+  const read = (relPath: string): Promise<Blob | null> => {
+    const doc = docPath
+    if (doc === null) return Promise.resolve(null)
+    const cached = files.get(relPath)
+    if (cached) return cached
+    const gen = generation
+    const promise = readFile(doc, relPath).then(
+      (bytes) => (gen === generation ? new Blob([bytes], { type: imageMimeType(relPath) }) : null),
+      () => null,
+    )
+    files.set(relPath, promise)
+    void promise.then((blob) => {
+      if (blob === null && files.get(relPath) === promise) files.delete(relPath)
+    })
+    return promise
   }
 
   return {
@@ -124,21 +147,18 @@ export function createLocalImageStore(
       revokeAll()
       docPath = next
     },
+    read,
     resolve(relPath) {
-      const doc = docPath
-      if (doc === null) return Promise.resolve(null)
+      if (docPath === null) return Promise.resolve(null)
       const cached = pending.get(relPath)
       if (cached) return cached
       const gen = generation
-      const promise = read(doc, relPath).then(
-        (bytes) => {
-          if (gen !== generation) return null
-          const url = objectUrls.create(new Blob([bytes], { type: imageMimeType(relPath) }))
-          live.set(url, relPath)
-          return url
-        },
-        () => null,
-      )
+      const promise = read(relPath).then((blob) => {
+        if (blob === null || gen !== generation) return null
+        const url = objectUrls.create(blob)
+        live.set(url, relPath)
+        return url
+      })
       pending.set(relPath, promise)
       void promise.then((url) => {
         if (url === null && pending.get(relPath) === promise) pending.delete(relPath)
@@ -152,6 +172,7 @@ export function createLocalImageStore(
         objectUrls.revoke(url)
         live.delete(url)
         pending.delete(relPath)
+        files.delete(relPath)
       }
     },
     isLive(url) {
@@ -184,15 +205,22 @@ export function missingImageNode(alt: string, path: string): Element {
   }
 }
 
+/** How `swapLocalImages` treats each local image. */
+export type LocalImageSwap = {
+  /** The new `src` for the image at `relPath` (relative to the document's folder), or null if it can't load. */
+  src: (relPath: string) => Promise<string | null>
+  /** What replaces an image that can't load: outside the folder, missing, or unreadable. */
+  missing: (alt: string, path: string) => ElementContent
+}
+
 /**
- * Swaps every local `<img src>` in a sanitized hast tree for a blob URL from
- * `store`, or replaces the image with a missing-image note. Images with a
- * scheme (http, https, data) or no `src` are left alone. Returns the blob URLs
- * the tree now uses.
+ * Swaps every local `<img src>` in a sanitized hast tree using `swap`.
+ * Images with a scheme (http, https, data) or no `src` are left alone.
+ * Returns the new `src` values the tree now uses.
  */
-export async function resolveLocalImages(
+export async function swapLocalImages(
   tree: HastRoot,
-  store: LocalImageStore,
+  swap: LocalImageSwap,
 ): Promise<string[]> {
   const targets: { node: Element; parent: Element | HastRoot; src: string }[] = []
   visit(tree, 'element', (node, _index, parent) => {
@@ -206,16 +234,26 @@ export async function resolveLocalImages(
   await Promise.all(
     targets.map(async ({ node, parent, src }) => {
       const relPath = resolveImagePath(src)
-      const url = relPath === null ? null : await store.resolve(relPath)
-      if (url !== null) {
-        node.properties.src = url
-        used.push(url)
+      const next = relPath === null ? null : await swap.src(relPath)
+      if (next !== null) {
+        node.properties.src = next
+        used.push(next)
         return
       }
       const index = parent.children.indexOf(node)
       const alt = typeof node.properties.alt === 'string' ? node.properties.alt : ''
-      if (index >= 0) parent.children[index] = missingImageNode(alt, displayImagePath(src))
+      if (index >= 0) parent.children[index] = swap.missing(alt, displayImagePath(src))
     }),
   )
   return used
+}
+
+/**
+ * Swaps every local `<img src>` in a sanitized hast tree for a blob URL from
+ * `store`, or replaces the image with a missing-image note. Images with a
+ * scheme (http, https, data) or no `src` are left alone. Returns the blob URLs
+ * the tree now uses.
+ */
+export function resolveLocalImages(tree: HastRoot, store: LocalImageStore): Promise<string[]> {
+  return swapLocalImages(tree, { src: store.resolve, missing: missingImageNode })
 }

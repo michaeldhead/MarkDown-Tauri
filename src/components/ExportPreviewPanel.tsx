@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2, X } from 'lucide-react'
 import { buildHtmlPreview, type HtmlPreview } from '../lib/export/html'
-import { createLocalImageStore, type LocalImageStore } from '../lib/localImages'
+import type { LocalImageStore } from '../lib/localImages'
 import { buildPlainText } from '../lib/export/plainText'
 import { deriveExportBaseName } from '../lib/export/fileName'
 import { handlePreviewLinkEvent } from '../lib/links'
 import { buildPdfBlob } from '../lib/export/pdf'
-import { buildWordPreviewHtml } from '../lib/export/wordPreview'
+import { buildWordPreview } from '../lib/export/wordPreview'
 import {
   PREVIEW_DEBOUNCE_MS,
   PREVIEW_FORMATS,
@@ -18,6 +18,8 @@ import {
 type ExportPreviewPanelProps = {
   content: string
   filePath: string | null
+  /** The open document's image cache, owned by App and shared with the exports. */
+  images: LocalImageStore
   onClose: () => void
   onExport: (format: PreviewFormat) => void
   otherModalOpen: boolean
@@ -41,9 +43,9 @@ async function build(
 ): Promise<Built> {
   switch (format) {
     case 'pdf':
-      return buildPdfBlob(content, title)
+      return buildPdfBlob(content, title, { docPath, store: images })
     case 'docx':
-      return buildWordPreviewHtml(content, title)
+      return buildWordPreview(content, title, docPath, images)
     case 'html-styled':
       return buildHtmlPreview(content, title, true, docPath, images)
     case 'html-clean':
@@ -70,9 +72,15 @@ function attachLinkHandlers(e: React.SyntheticEvent<HTMLIFrameElement>) {
   for (const type of ['click', 'auxclick', 'mousedown']) doc.addEventListener(type, listener)
 }
 
+// Builds depend on the document's folder (its images) as well as its text.
+function cacheKey(content: string, docPath: string | null): string {
+  return `${docPath ?? ''}\n${content}`
+}
+
 export default function ExportPreviewPanel({
   content,
   filePath,
+  images: imageStore,
   onClose,
   onExport,
   otherModalOpen,
@@ -95,7 +103,6 @@ export default function ExportPreviewPanel({
     content: string
     filePath: string | null
   } | null>(null)
-  const [imageStore] = useState(() => createLocalImageStore())
   const urlRef = useRef<string | null>(null)
   const onCloseRef = useRef(onClose)
   const otherModalRef = useRef(otherModalOpen)
@@ -135,7 +142,8 @@ export default function ExportPreviewPanel({
       const docPath = filePathRef.current
       requestedRef.current = { format, content: text, filePath: docPath }
       setError(null)
-      const cached = cacheRef.current.get(format, text)
+      const key = cacheKey(text, docPath)
+      const cached = cacheRef.current.get(format, key)
       // A cached web page is only reusable for the same document while every
       // blob URL it references is still live.
       const cacheUsable =
@@ -155,7 +163,8 @@ export default function ExportPreviewPanel({
       try {
         const title = deriveExportBaseName(text, docPath)
         const built = await build(format, text, title, docPath, imageStore)
-        cacheRef.current.set(format, text, built)
+        // A document switch mid-build leaves its images unread; don't keep it.
+        if (imageStore.documentPath === docPath) cacheRef.current.set(format, key, built)
         if (isStale()) return
         display(format, built)
         setBuilding(false)
@@ -203,9 +212,8 @@ export default function ExportPreviewPanel({
       debouncer.cancel()
       revokeUrl()
       cache.clear()
-      imageStore.dispose()
     }
-  }, [revokeUrl, imageStore])
+  }, [revokeUrl])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

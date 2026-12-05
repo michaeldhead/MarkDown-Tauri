@@ -37,6 +37,7 @@ import type { PaletteItem } from './lib/palette'
 import { buildTopology, countWords, getActiveSectionIndex } from './lib/outline'
 import { slugFromPath, snapshotFilename } from './lib/timeline'
 import { basename } from './lib/paths'
+import { createLocalImageStore } from './lib/localImages'
 import {
   exportHtmlClean as runExportHtmlClean,
   exportHtmlStyled as runExportHtmlStyled,
@@ -919,21 +920,29 @@ function MainWindowApp() {
   }, [addTab])
 
   // ----- Exports -----
+  // The open document's relative images, read once and shared by the Export
+  // Preview Panel's builds and the exports themselves.
+  const [exportImages] = useState(() => createLocalImageStore())
+  useEffect(() => {
+    exportImages.setDocument(filePath)
+  }, [exportImages, filePath])
+  useEffect(() => () => exportImages.dispose(), [exportImages])
+
   const exportHtmlStyled = useCallback(async () => {
     try {
-      await runExportHtmlStyled({ markdown: content, filePath })
+      await runExportHtmlStyled({ markdown: content, filePath, images: exportImages })
     } catch (err) {
       console.error('Export failed:', err)
     }
-  }, [content, filePath])
+  }, [content, filePath, exportImages])
 
   const exportHtmlClean = useCallback(async () => {
     try {
-      await runExportHtmlClean({ markdown: content, filePath })
+      await runExportHtmlClean({ markdown: content, filePath, images: exportImages })
     } catch (err) {
       console.error('Export failed:', err)
     }
-  }, [content, filePath])
+  }, [content, filePath, exportImages])
 
   const exportPlainText = useCallback(async () => {
     try {
@@ -945,7 +954,7 @@ function MainWindowApp() {
 
   const exportPdf = useCallback(async () => {
     try {
-      await exportToPdf({ markdown: content, filePath })
+      await exportToPdf({ markdown: content, filePath, images: exportImages })
     } catch (err) {
       console.error('PDF export failed:', err)
       const { message } = await import('@tauri-apps/plugin-dialog')
@@ -954,11 +963,11 @@ function MainWindowApp() {
         kind: 'error',
       })
     }
-  }, [content, filePath])
+  }, [content, filePath, exportImages])
 
   const exportDocx = useCallback(async () => {
     try {
-      await exportToDocx({ markdown: content, filePath })
+      await exportToDocx({ markdown: content, filePath, images: exportImages })
     } catch (err) {
       console.error('DOCX export failed:', err)
       const { message } = await import('@tauri-apps/plugin-dialog')
@@ -967,7 +976,7 @@ function MainWindowApp() {
         kind: 'error',
       })
     }
-  }, [content, filePath])
+  }, [content, filePath, exportImages])
 
   const exportFromPreview = useCallback(
     (format: PreviewFormat) => {
@@ -2050,6 +2059,7 @@ function MainWindowApp() {
           <ExportPreviewPanel
             content={content}
             filePath={filePath}
+            images={exportImages}
             onClose={() => setExportPreviewOpen(false)}
             onExport={exportFromPreview}
             otherModalOpen={paletteOpen || langPickerOpen || exportOpen || aboutOpen || helpOpen}
