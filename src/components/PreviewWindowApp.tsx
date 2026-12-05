@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { emit, listen } from '@tauri-apps/api/event'
 import PreviewPane from './PreviewPane'
 import { applyTheme, type Theme } from '../lib/theme'
@@ -25,6 +25,7 @@ const RENDER_SETTLE_MS = 50
 
 export default function PreviewWindowApp() {
   const [content, setContent] = useState<string>('')
+  const [filePath, setFilePath] = useState<string | null>(null)
   const previewRef = useRef<HTMLDivElement | null>(null)
   // Last known editor top line. Updated by every preview-scroll-update
   // and used after content re-renders to restore the user's view.
@@ -45,6 +46,7 @@ export default function PreviewWindowApp() {
             if (cancelled) return
             const payload = event.payload
             setContent(payload.content)
+            setFilePath(payload.filePath ?? null)
             if (payload.theme === 'dark' || payload.theme === 'ink') {
               applyTheme(payload.theme, payload.accentColor)
             }
@@ -93,6 +95,14 @@ export default function PreviewWindowApp() {
     return () => window.clearTimeout(id)
   }, [content])
 
+  // Images loading after the render shift the anchors; restore the editor's
+  // position. One-way sync, so there's no feedback flag to manage here.
+  const resyncAfterLayoutChange = useCallback(() => {
+    const container = previewRef.current
+    if (!container || lastTopLineRef.current === 0) return
+    syncPreviewToEditorLine(container, lastTopLineRef.current)
+  }, [])
+
   return (
     <div
       style={{
@@ -102,7 +112,12 @@ export default function PreviewWindowApp() {
         color: 'var(--text-primary)',
       }}
     >
-      <PreviewPane content={content} ref={previewRef} />
+      <PreviewPane
+        content={content}
+        filePath={filePath}
+        ref={previewRef}
+        onLayoutChange={resyncAfterLayoutChange}
+      />
     </div>
   )
 }

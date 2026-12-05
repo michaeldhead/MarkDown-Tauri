@@ -29,6 +29,7 @@ export function handleMockCommand(cmd: string, _args?: unknown): unknown {
     case 'save_dialog':
     case 'write_file':
     case 'write_file_bytes':
+    case 'read_document_image':
     case 'write_snapshot':
     case 'register_file_association':
     case 'show_editor_context_menu':

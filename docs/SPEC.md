@@ -1163,6 +1163,31 @@ Tuning after jobs 006–011. The UX reviewer judged the flow from the code inste
 
 ---
 
+## Relative Image Paths in the Preview (completed 2026-12-05)
+
+### What was built
+- Native command `read_document_image(doc_path, rel_path)` in `lib.rs`. It canonicalizes the document's folder and `folder.join(rel_path)`, refuses empty, absolute, drive-prefixed and UNC paths, refuses anything whose canonical path isn't under the canonical folder, serves only image extensions (png, jpg, jpeg, gif, webp, svg, bmp, ico, avif) up to 50 MiB, and returns the raw bytes as `tauri::ipc::Response`, so JS gets an `ArrayBuffer` instead of a JSON number array.
+- `src/lib/localImages.ts`: `isLocalImageSrc` (no scheme and not `//`), `displayImagePath` (strips `?query`/`#hash` first, then percent-decodes, so `%3F`/`%23` stay part of the file name), `resolveImagePath` (normalizes `\`, `.` and `..`, and returns null for absolute paths or paths that climb out of the folder, which then never reach Rust), `createLocalImageStore` (blob URLs cached per relative path, with `setDocument` revoking everything when the document changes, `retainOnly` revoking URLs a new render doesn't use, failed reads not cached, and reads that finish after a document switch dropped), and `resolveLocalImages`, which swaps local `<img src>` in the sanitized hast for blob URLs or replaces the image with `<span class="image-missing">alt <small class="image-missing-note">image not found: path</small></span>`. The note uses an inline style so it looks the same in the pane and in the export iframes.
+- `renderMarkdownWithLocalImages(md, docPath, store)` in `preview.ts` runs the same processor (`run` + `stringify`) and resolves images AFTER `rehype-sanitize`, which strips `blob:`. `renderMarkdown`, and so every export, is unchanged and keeps the relative paths.
+- Surfaces: `PreviewPane` takes `filePath` and owns a store. The main pane gets the active tab's path, and the detached window now keeps `filePath` from `preview-content-update`. The Export Preview Panel's Web Page (Styled/Clean) tabs use `buildHtmlPreview` from `export/html.ts`, rebuild when `filePath` changes, and reuse a cached web page only if it was built for the same document and all its blob URLs are still live.
+- Scroll sync: `PreviewPane` listens for image `load`/`error` in the capture phase and calls `onLayoutChange` once per frame. In split view `App` re-applies editor → preview sync, setting `isSyncingScroll` before the write and clearing it if `scrollTop` didn't move. The detached window re-applies its last editor top line.
+- Untitled documents: every relative image shows the note and nothing is read.
+- Fixture `test-fixtures/relative-images/` (with `docs/guide.md`, images under `docs/screenshots/clerk/`, `docs/notes.txt` and an `outside.png` above `docs/`) is used by `src/lib/localImages.test.ts` and by the Rust tests for `resolve_document_image`.
+
+### Deviations
+- "Revoke on re-render" is implemented as revoking the URLs the new render no longer uses. Revoking all of them on each keystroke would defeat the per-path cache and reload every image.
+- `data:` images were already stripped by the sanitizer (`src` protocols are `http`/`https` only), and that is left as it was. The resolver doesn't touch them either way.
+- Root-relative (`/x.png`) and drive paths count as outside the folder and get the note. Drive and `file:` paths lose their `src` in the sanitizer, as before.
+- The Word Document preview tab is unchanged. Real exports keep relative paths.
+- A cached blob isn't refreshed when the image changes on disk. Reopening the file or removing the image from the document refreshes it.
+
+### Lessons learned
+- On Windows, `fs::canonicalize` collapses `..` lexically before touching the disk, so `missing/../a.png` resolves even if `missing/` doesn't exist. Confinement relies on comparing canonical paths, not on `..` failing.
+- Image `load` doesn't bubble. Use a capture-phase listener on the preview container.
+- A same-value `scrollTop` write fires no scroll event, so a suppression flag set before it must be cleared by hand.
+
+---
+
 ## Backlog
 
 | ID | Item | Notes |
