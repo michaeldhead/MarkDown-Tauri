@@ -1188,6 +1188,49 @@ Tuning after jobs 006–011. The UX reviewer judged the flow from the code inste
 
 ---
 
+## Images in Exports (completed 2026-12-05)
+
+### What was built
+- Exports embed images linked by a path relative to the document, reusing #45's resolution (`resolveImagePath`), folder confinement (`read_document_image`) and cache (`LocalImageStore`). There is no second path resolver.
+- `LocalImageStore.read(relPath)` returns the file as a `Blob` from the same per-path cache that `resolve` turns into blob URLs. Each file is read at most once while it stays cached. `setDocument` drops everything, and `retainOnly` drops the files whose URLs it revokes.
+- `src/lib/export/images.ts`:
+  - `localImagePaths` lists the local images, inline or reference-style.
+  - `imageInfo` reads the format and pixel size from the PNG/JPEG/GIF/BMP header.
+  - `loadExportImages(markdown, source, target)` reads each path through the store, with 4 reads at a time. It keeps what the target accepts and re-encodes anything else as PNG on a canvas (`rasterizeToPng`, browser only), then applies the target's `prepare`. Decoded results are memoised per target in a `WeakMap` keyed by the store's cached `Blob`, so the Export Preview Panel's rebuild on each edit doesn't decode again.
+  - Also: `fitSize` (shrink only, keeping the aspect ratio), `imagePlaceholder` (`[image: alt]`) and `blobToDataUrl`.
+- PDF (`pdf.tsx`):
+  - A paragraph or table cell is split into `Text` runs, with an `Image` block (src is a typed `Blob`) for each embeddable image it holds directly.
+  - Images are sized at 96 px/in, capped to the width available there (468 pt, minus list markers, nested-list indent, quote rule and cell padding) and to the page height. react-pdf never splits an `Image`.
+  - Accepts PNG and JPEG. PNGs with an alpha channel or palette transparency are first flattened onto white by `pngFlatten.ts` (see Lessons).
+- PDF list fix: an item is now a column with a head row (marker plus the first block) and the rest indented beneath it.
+  - First block a paragraph: the marker gets the paragraph's line height (1.6) and the paragraph gets `orphans={1} widows={1}`, so the marker and the first line fit, or move, together.
+  - First block an image or heading: the head row gets `wrap={false}`.
+- Word (`docx.ts`): `ImageRun` with `type` and pixel size from the image data, fitted to the width available there (the 6.5 in / 624 px content width, minus list indent, quote indent or cell margins) and to the page height, with alt text. Accepts PNG, JPEG, GIF and BMP.
+- HTML Styled/Clean: `renderMarkdownForExport` swaps each local `<img src>` for a base64 `data:` URI AFTER sanitizing. `swapLocalImages` in `localImages.ts` is #45's swap made pluggable: `src` and `missing` are parameters.
+- Fallbacks: missing images, images outside the folder, unreadable or undecodable images, and every relative image in an untitled document become `[image: alt]` in every export, and the export still succeeds. Remote `http(s)` images stay `[image: alt]` in PDF/Word and stay links in HTML. Plain Text is unchanged.
+- Wiring:
+  - `App` owns one `LocalImageStore` for exports (`setDocument` follows the active tab) and passes it to `ExportPreviewPanel` (prop `images`) and to every export (`ExportDoc.images`).
+  - Each export reads through it into a private store (`readThrough`), so a tab switch mid-export can't drop its images.
+  - The panel's PDF tab passes `{ docPath, store }` to `buildPdfBlob`. The Word Document tab uses `buildWordPreview`, which shows blob URLs and `[image: alt]` where the .docx will.
+  - The panel cache is keyed on document path plus content, and a build is not cached if the document changed while it ran.
+- Tests: `images.test.ts`, `pngFlatten.test.ts`, `exportImages.test.tsx` (fixture embedding in PDF, DOCX `word/media` and HTML `data:`; fallbacks; scaling; the list page-break sweep; shared-cache reuse). Helpers are in `imageFixtures.testutil.ts`.
+
+### Deviations
+- PDF: images nested inside links or emphasis, in headings, or in raw HTML stay `[image: alt]`, because react-pdf can't put an `Image` inside `Text`. Word embeds them wherever they are.
+- PDF list rule: items whose first block is a code block, quote, table or nested list keep a breakable row. Holding those together could push a long block past a page.
+- WebP, SVG, AVIF and ICO (and GIF/BMP for PDF) need a canvas to convert. In Node (tests) they fall back to `[image: alt]`. Animated GIFs embed their first frame in PDF.
+- The cached file isn't refreshed when an image changes on disk while the document stays open (as in #45). Reopening the document refreshes it.
+- react-pdf still lays out and writes the whole PDF in one synchronous step. Measured in Node on 60 screenshots of 1600x900 over 70 pages: about 1.35 s, of which about 0.7 s is the same document without images. Moving PDF rendering to a Web Worker is the remaining step if that pause matters.
+
+### Lessons learned
+- react-pdf reads `'wrap' in props`, so `wrap={undefined}` forbids wrapping. Spread the prop only when it is `false`.
+- react-pdf splits a row's children independently. A marker `Text` beside a body `View` stays on the page while the body's first paragraph moves away (default orphans/widows of 2, or a taller line). That was the bullet bug.
+- pdfkit embeds an opaque, non-interlaced PNG's data as it is, but synchronously decodes every PNG with alpha or palette transparency to build an `/SMask`. 60 RGBA screenshots blocked for about 3.2 s. Flattening onto white with `DecompressionStream`/`CompressionStream`, one image at a time, removes that.
+- react-pdf's `{ data, format }` image source base64-encodes the buffer for its cache key. Pass a typed `Blob` instead.
+- `CompressionStream('deflate')` produces zlib-wrapped data, which is what PNG `IDAT` needs (`'deflate-raw'` would not be).
+
+---
+
 ## Backlog
 
 | ID | Item | Notes |

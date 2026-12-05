@@ -17,7 +17,10 @@ describe.each([
     const save = vi.fn(async () => {})
     await run(doc, { build, save })
     expect(build).toHaveBeenCalledTimes(1)
-    expect(build).toHaveBeenCalledWith(MD, 'My Doc')
+    expect(build).toHaveBeenCalledWith(MD, 'My Doc', {
+      docPath: doc.filePath,
+      store: expect.objectContaining({ read: expect.any(Function) }),
+    })
     expect(save).toHaveBeenCalledTimes(1)
     expect(save).toHaveBeenCalledWith('My Doc.html', HTML_FILTER, 'SENTINEL')
   })

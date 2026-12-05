@@ -11,7 +11,10 @@ describe('exportToDocx', () => {
     const save = vi.fn(async () => {})
     await exportToDocx(doc, { build, save })
     expect(build).toHaveBeenCalledTimes(1)
-    expect(build).toHaveBeenCalledWith(MD, 'My Doc')
+    expect(build).toHaveBeenCalledWith(MD, 'My Doc', {
+      docPath: doc.filePath,
+      store: expect.objectContaining({ read: expect.any(Function) }),
+    })
     expect(save).toHaveBeenCalledTimes(1)
     expect(save).toHaveBeenCalledWith(
       'My Doc.docx',

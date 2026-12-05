@@ -2,10 +2,19 @@ import type * as Docx from 'docx'
 import type { List, ListItem, Nodes, Table } from 'mdast'
 import { parseMarkdown, walk } from './parse'
 import { stripTags } from './htmlText'
+import {
+  embeddedImage,
+  fitSize,
+  imagePlaceholder,
+  loadExportImages,
+  type ExportImages,
+  type ImageSource,
+  type ImageTarget,
+} from './images'
 
 type Lib = typeof Docx
 type Block = Docx.Paragraph | Docx.Table
-type Inline = Docx.TextRun | Docx.ExternalHyperlink
+type Inline = Docx.TextRun | Docx.ExternalHyperlink | Docx.ImageRun
 type Definitions = Map<string, string>
 
 interface Ctx {
@@ -20,6 +29,9 @@ interface Ctx {
 interface Env {
   lib: Lib
   defs: Definitions
+  images: ExportImages
+  // Width (twips) available to a paragraph here, so images fit lists, quotes and cells.
+  width: number
   quote: boolean
   // Next numbering instance, so each ordered list restarts at its own start.
   instances: { next: number }
@@ -44,6 +56,15 @@ const PAGE_WIDTH = 12240
 const PAGE_HEIGHT = 15840
 const MARGIN = 1440
 const CONTENT_WIDTH = 9360
+const CONTENT_HEIGHT = PAGE_HEIGHT - 2 * MARGIN
+// docx sizes images in pixels at 96 to the inch; a twip is 1/1440 inch.
+const TWIPS_PER_PX = 15
+// An image taller than the page would be cut off, so it's shrunk to fit.
+const MAX_IMAGE_HEIGHT_PX = Math.floor(CONTENT_HEIGHT / TWIPS_PER_PX) - 24
+// Default left and right table cell margins (0.08 in each).
+const CELL_MARGINS = 2 * 115
+// Word embeds these natively; anything else is re-encoded as PNG.
+const DOCX_IMAGES: ImageTarget = { id: 'docx', accept: new Set(['png', 'jpg', 'gif', 'bmp']) }
 const INDENT = 720
 const HANGING = 360
 const MAX_LEVEL = 8
@@ -135,8 +156,28 @@ function inline(node: Nodes, env: Env, ctx: Ctx): Inline[] {
     case 'html':
       return [run(env, stripTags(node.value), ctx)]
     case 'image':
-    case 'imageReference':
-      return [run(env, `[image: ${node.alt ?? ''}]`, ctx)]
+    case 'imageReference': {
+      const image = embeddedImage(node, env.defs, env.images)
+      if (!image) return [run(env, imagePlaceholder(node.alt ?? ''), ctx)]
+      const size = fitSize(
+        image.width,
+        image.height,
+        Math.floor(env.width / TWIPS_PER_PX),
+        MAX_IMAGE_HEIGHT_PX,
+      )
+      const alt = node.alt ?? ''
+      return [
+        new env.lib.ImageRun({
+          type: image.format,
+          data: image.data,
+          transformation: {
+            width: Math.max(1, Math.round(size.width)),
+            height: Math.max(1, Math.round(size.height)),
+          },
+          altText: { name: alt || 'image', description: alt, title: alt },
+        }),
+      ]
+    }
     case 'strong':
       return childRuns(node, env, { ...ctx, bold: true })
     case 'emphasis':
@@ -244,6 +285,7 @@ function tableBlock(node: Table, env: Env, ctx: Ctx): Block[] {
     env.lib
   const columns = Math.max(...node.children.map((r) => r.children.length))
   const colWidth = Math.floor(CONTENT_WIDTH / columns)
+  const cellEnv: Env = { ...env, width: Math.min(env.width, colWidth) - CELL_MARGINS }
   const rows = node.children.map((row, r) => {
     const head = r === 0
     const cellCtx: Ctx = head ? { ...ctx, bold: true, color: 'FFFFFF', header: true } : ctx
@@ -257,7 +299,7 @@ function tableBlock(node: Table, env: Env, ctx: Ctx): Block[] {
         children: children as Docx.Paragraph[],
       })
     const cells = row.children.map((c) =>
-      cell([paragraph(env, inlineRuns(c.children, env, cellCtx))]),
+      cell([paragraph(cellEnv, inlineRuns(c.children, cellEnv, cellCtx))]),
     )
     for (let i = cells.length; i < columns; i++) {
       cells.push(cell([new Paragraph({ children: [] })]))
@@ -289,6 +331,7 @@ function listItem(
   }
   const box = item.checked == null ? '' : item.checked ? '☑ ' : '☐ '
   const out: Block[] = []
+  env = { ...env, width: Math.min(env.width, CONTENT_WIDTH - INDENT * (level + 1)) }
   let rest = item.children
   const first = rest[0]
   if (first?.type === 'paragraph') {
@@ -349,7 +392,7 @@ function block(node: Nodes, env: Env, ctx: Ctx): Block[] {
     case 'blockquote':
       return blocks(
         node.children,
-        { ...env, quote: true },
+        { ...env, quote: true, width: env.width - HANGING },
         { ...ctx, italic: true, color: MUTED },
       )
     case 'list':
@@ -389,11 +432,14 @@ export function buildDocxDocument(
   markdown: string,
   title: string,
   lib: Lib,
+  images: ExportImages = new Map(),
 ): Docx.Document {
   const root = parseMarkdown(markdown)
   const env: Env = {
     lib,
     defs: collectDefinitions(root),
+    images,
+    width: CONTENT_WIDTH,
     quote: false,
     instances: { next: 1 },
   }
@@ -454,10 +500,16 @@ export function buildDocxDocument(
   })
 }
 
+/** Reads and decodes the images a .docx of `markdown` embeds. */
+export function loadDocxImages(markdown: string, source?: ImageSource): Promise<ExportImages> {
+  return loadExportImages(markdown, source, DOCX_IMAGES)
+}
+
 export async function buildDocxBlob(
   markdown: string,
   title: string,
+  images?: ImageSource,
 ): Promise<Blob> {
-  const lib = await import('docx')
-  return lib.Packer.toBlob(buildDocxDocument(markdown, title, lib))
+  const [lib, embedded] = await Promise.all([import('docx'), loadDocxImages(markdown, images)])
+  return lib.Packer.toBlob(buildDocxDocument(markdown, title, lib, embedded))
 }

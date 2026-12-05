@@ -1,15 +1,27 @@
-import type { ReactElement, ReactNode } from 'react'
+import { cloneElement, type ReactElement, type ReactNode } from 'react'
 import type {
   Document,
   DocumentProps,
+  Image,
   Link,
   Page,
   Text,
   View,
 } from '@react-pdf/renderer'
-import type { List, Nodes, Table } from 'mdast'
+import type { List, ListItem, Nodes, Table } from 'mdast'
 import { parseMarkdown, walk } from './parse'
 import { stripTags } from './htmlText'
+import {
+  embeddedImage,
+  fitSize,
+  imagePlaceholder,
+  loadExportImages,
+  type ExportImage,
+  type ExportImages,
+  type ImageSource,
+  type ImageTarget,
+} from './images'
+import { flattenPngOnWhite } from './pngFlatten'
 
 export interface PdfComponents {
   Document: typeof Document
@@ -17,6 +29,7 @@ export interface PdfComponents {
   View: typeof View
   Text: typeof Text
   Link: typeof Link
+  Image: typeof Image
 }
 
 type Style = Record<string, string | number>
@@ -31,6 +44,9 @@ interface Ctx {
 interface Env {
   c: PdfComponents
   defs: Definitions
+  images: ExportImages
+  // Width (pt) available to a block here, so images fit lists, quotes and cells.
+  width: number
   // Text color override: muted in blockquotes, white in the table header.
   color?: string
 }
@@ -40,14 +56,38 @@ const GRAY = '#F3F4F6'
 const RULE = '#D1D5DB'
 const MUTED = '#6B7280'
 
+// US Letter is 612 x 792 pt; the page has a 72 pt margin all round.
+const PAGE_PADDING = 72
+const CONTENT_WIDTH = 612 - 2 * PAGE_PADDING
+const CONTENT_HEIGHT = 792 - 2 * PAGE_PADDING
+// Images are never split, so one taller than the page is shrunk to fit.
+const MAX_IMAGE_HEIGHT = CONTENT_HEIGHT - 20
+// CSS pixels are 1/96 in; PDF points are 1/72 in.
+const PT_PER_PX = 72 / 96
+
+// react-pdf embeds PNG and JPEG; anything else is re-encoded as PNG. PNG
+// transparency is flattened onto the white page first, so pdfkit doesn't
+// decode every screenshot synchronously (see pngFlatten.ts).
+const PDF_IMAGES: ImageTarget = {
+  id: 'pdf',
+  accept: new Set(['png', 'jpg']),
+  async prepare(image) {
+    if (image.format !== 'png') return image
+    const data = await flattenPngOnWhite(image.data)
+    if (data === image.data) return image
+    return { ...image, data, blob: new Blob([data as Uint8Array<ArrayBuffer>], { type: 'image/png' }) }
+  },
+}
+
 const PAGE: Style = {
-  padding: 72,
+  padding: PAGE_PADDING,
   fontFamily: 'Helvetica',
   fontSize: 11,
   color: '#1F2937',
 }
 const BLOCK: Style = { marginBottom: 10 }
-const PARAGRAPH: Style = { ...BLOCK, lineHeight: 1.6 }
+const BODY_LINE_HEIGHT = 1.6
+const PARAGRAPH: Style = { ...BLOCK, lineHeight: BODY_LINE_HEIGHT }
 const HEADINGS: Style[] = [
   {
     ...BLOCK,
@@ -78,16 +118,26 @@ const CODE_BOX: Style = {
 }
 const CODE_LABEL: Style = { fontSize: 8, color: MUTED, marginBottom: 4 }
 const CODE_TEXT: Style = { fontFamily: 'Courier', fontSize: 9.5 }
+const QUOTE_BORDER = 3
+const QUOTE_PADDING = 10
 const QUOTE: Style = {
   ...BLOCK,
-  borderLeftWidth: 3,
+  borderLeftWidth: QUOTE_BORDER,
   borderLeftColor: RULE,
-  paddingLeft: 10,
+  paddingLeft: QUOTE_PADDING,
 }
-const LIST_ITEM: Style = { flexDirection: 'row', marginBottom: 4 }
-const LIST_MARKER: Style = { width: 24 }
+const MARKER_WIDTH = 24
+const NESTED_INDENT = 12
+const LIST_ITEM: Style = { marginBottom: 4 }
+const LIST_HEAD: Style = { flexDirection: 'row' }
+const LIST_MARKER: Style = { width: MARKER_WIDTH }
+// A marker beside a paragraph uses the paragraph's line height, so the two
+// lines are the same height and fit, or don't fit, a page together.
+const LIST_MARKER_LINE: Style = { width: MARKER_WIDTH, lineHeight: BODY_LINE_HEIGHT }
 const LIST_BODY: Style = { flex: 1 }
-const LIST_NESTED: Style = { ...BLOCK, marginLeft: 12 }
+const LIST_REST: Style = { marginLeft: MARKER_WIDTH }
+const LIST_NESTED: Style = { ...BLOCK, marginLeft: NESTED_INDENT }
+const IMAGE: Style = { marginBottom: 10 }
 const RULE_STYLE: Style = {
   borderBottomWidth: 1,
   borderBottomColor: RULE,
@@ -95,10 +145,12 @@ const RULE_STYLE: Style = {
 }
 const LINK: Style = { color: BLUE, textDecoration: 'underline' }
 const ROW: Style = { flexDirection: 'row' }
+const CELL_PADDING = 4
+const CELL_BORDER = 0.5
 const CELL: Style = {
   flex: 1,
-  padding: 4,
-  borderWidth: 0.5,
+  padding: CELL_PADDING,
+  borderWidth: CELL_BORDER,
   borderColor: RULE,
 }
 const HEADER_CELL: Style = { ...CELL, backgroundColor: BLUE }
@@ -180,7 +232,7 @@ function inline(node: Nodes, env: Env, ctx: Ctx, key: string): ReactElement[] {
       return [run(env, stripTags(node.value), ctx, key)]
     case 'image':
     case 'imageReference':
-      return [run(env, `[image: ${node.alt ?? ''}]`, ctx, key)]
+      return [run(env, imagePlaceholder(node.alt ?? ''), ctx, key)]
     case 'strong':
       return childRuns(node, env, { ...ctx, bold: true }, key)
     case 'emphasis':
@@ -212,6 +264,59 @@ function textBlock(
   )
 }
 
+function imageBlock(env: Env, image: ExportImage, key: string): ReactElement {
+  const { Image } = env.c
+  const size = fitSize(
+    image.width * PT_PER_PX,
+    image.height * PT_PER_PX,
+    env.width,
+    MAX_IMAGE_HEIGHT,
+  )
+  return <Image key={key} src={image.blob} style={{ ...IMAGE, ...size }} />
+}
+
+function isBlank(node: Nodes): boolean {
+  return node.type === 'break' || (node.type === 'text' && node.value.trim() === '')
+}
+
+/**
+ * A paragraph (or table cell) as blocks: text runs in `Text`, with each
+ * embeddable image it holds directly as its own `Image` block between them.
+ * Images react-pdf can't hold inside text, nested in links or emphasis, or
+ * not embeddable stay `[image: alt]`. Without images this is one `Text`.
+ */
+function flowBlocks(
+  env: Env,
+  nodes: Nodes[],
+  ctx: Ctx,
+  style: Style,
+  key: string,
+): ReactElement[] {
+  const images = nodes.map((n) => embeddedImage(n, env.defs, env.images))
+  if (images.every((img) => img === undefined)) {
+    return [textBlock(env, nodes, ctx, style, key)]
+  }
+  const out: ReactElement[] = []
+  let pending: Nodes[] = []
+  const flush = () => {
+    if (pending.some((n) => !isBlank(n))) {
+      out.push(textBlock(env, pending, ctx, style, `${key}-${out.length}`))
+    }
+    pending = []
+  }
+  nodes.forEach((node, i) => {
+    const image = images[i]
+    if (!image) {
+      pending.push(node)
+      return
+    }
+    flush()
+    out.push(imageBlock(env, image, `${key}-${out.length}`))
+  })
+  flush()
+  return out
+}
+
 function blocks(
   nodes: Nodes[],
   env: Env,
@@ -222,7 +327,9 @@ function blocks(
 }
 
 function tableBlock(node: Table, env: Env, ctx: Ctx, key: string): ReactElement {
-  const { View, Text } = env.c
+  const { View } = env.c
+  const columns = Math.max(1, ...node.children.map((r) => r.children.length))
+  const cellWidth = env.width / columns - 2 * (CELL_PADDING + CELL_BORDER)
   return (
     <View key={key} style={BLOCK}>
       {node.children.map((row, r) => (
@@ -231,17 +338,79 @@ function tableBlock(node: Table, env: Env, ctx: Ctx, key: string): ReactElement 
             const head = r === 0
             const cellKey = `${key}-${r}-${i}`
             const cellCtx = head ? { ...ctx, bold: true } : ctx
-            const cellEnv = head ? { ...env, color: '#FFFFFF' } : env
+            const cellEnv = { ...env, width: cellWidth, color: head ? '#FFFFFF' : env.color }
             return (
               <View key={cellKey} style={head ? HEADER_CELL : CELL}>
-                <Text style={cellEnv.color ? { color: cellEnv.color } : {}}>
-                  {inlineRuns(cell.children, cellEnv, cellCtx, cellKey)}
-                </Text>
+                {flowBlocks(cellEnv, cell.children, cellCtx, {}, `${cellKey}-t`)}
               </View>
             )
           })}
         </View>
       ))}
+    </View>
+  )
+}
+
+function listMarker(list: List, item: ListItem, i: number): string {
+  let marker = list.ordered ? `${(list.start ?? 1) + i}.` : '•'
+  if (item.checked != null) {
+    const box = item.checked ? '☑' : '☐'
+    marker = list.ordered ? `${marker} ${box}` : box
+  }
+  return marker
+}
+
+/**
+ * One list item. The marker and the item's first block sit in a head row; the
+ * rest of the item follows, indented to match. react-pdf splits a row's
+ * children independently, so the head is built so that the marker can't stay
+ * on one page while the first line moves to the next:
+ * - first block a paragraph: the marker gets the paragraph's line height and
+ *   the paragraph may split after any line (orphans and widows of 1), so the
+ *   marker and the first line fit, or move, together;
+ * - first block an image or heading: the head row doesn't wrap at all.
+ * Other first blocks (code, quote, table, nested list) keep a breakable row.
+ */
+function listItemBlock(
+  list: List,
+  item: ListItem,
+  i: number,
+  env: Env,
+  ctx: Ctx,
+  key: string,
+): ReactElement {
+  const { View, Text } = env.c
+  const body: ReactElement[] = item.children.flatMap((child, j) =>
+    child.type === 'list'
+      ? [listBlock(child, env, ctx, `${key}-${j}`, true)]
+      : block(child, env, ctx, `${key}-${j}`),
+  )
+  const [first, ...rest] = body
+  const firstNode = item.children[0]
+  const textFirst = firstNode?.type === 'paragraph' && first?.type === Text
+  const atomicFirst =
+    first !== undefined &&
+    !textFirst &&
+    (first.type === env.c.Image || firstNode?.type === 'heading')
+  const head =
+    textFirst && first
+      ? cloneElement(first as ReactElement<{ orphans?: number; widows?: number }>, {
+          orphans: 1,
+          widows: 1,
+        })
+      : first
+  // react-pdf reads `'wrap' in props`, so a `wrap={undefined}` would also
+  // forbid wrapping. Pass the prop only to forbid it.
+  const headProps = atomicFirst ? { wrap: false } : {}
+  return (
+    <View key={key} style={LIST_ITEM}>
+      <View style={LIST_HEAD} {...headProps}>
+        <Text style={textFirst ? LIST_MARKER_LINE : LIST_MARKER}>
+          {listMarker(list, item, i)}
+        </Text>
+        <View style={LIST_BODY}>{head}</View>
+      </View>
+      {rest.length > 0 ? <View style={LIST_REST}>{rest}</View> : null}
     </View>
   )
 }
@@ -253,30 +422,14 @@ function listBlock(
   key: string,
   nested: boolean,
 ): ReactElement {
-  const { View, Text } = env.c
-  const start = node.start ?? 1
+  const { View } = env.c
+  const width = (nested ? env.width - NESTED_INDENT : env.width) - MARKER_WIDTH
+  const itemEnv = { ...env, width }
   return (
     <View key={key} style={nested ? LIST_NESTED : BLOCK}>
-      {node.children.map((item, i) => {
-        const itemKey = `${key}-${i}`
-        let marker = node.ordered ? `${start + i}.` : '•'
-        if (item.checked != null) {
-          const box = item.checked ? '☑' : '☐'
-          marker = node.ordered ? `${marker} ${box}` : box
-        }
-        return (
-          <View key={itemKey} style={LIST_ITEM}>
-            <Text style={LIST_MARKER}>{marker}</Text>
-            <View style={LIST_BODY}>
-              {item.children.flatMap((child, j) =>
-                child.type === 'list'
-                  ? [listBlock(child, env, ctx, `${itemKey}-${j}`, true)]
-                  : block(child, env, ctx, `${itemKey}-${j}`),
-              )}
-            </View>
-          </View>
-        )
-      })}
+      {node.children.map((item, i) =>
+        listItemBlock(node, item, i, itemEnv, ctx, `${key}-${i}`),
+      )}
     </View>
   )
 }
@@ -287,7 +440,7 @@ function block(node: Nodes, env: Env, ctx: Ctx, key: string): ReactElement[] {
     case 'definition':
       return []
     case 'paragraph':
-      return [textBlock(env, node.children, ctx, PARAGRAPH, key)]
+      return flowBlocks(env, node.children, ctx, PARAGRAPH, key)
     case 'heading': {
       const hctx = { ...ctx, bold: true }
       const style = HEADINGS[Math.min(node.depth, 4) - 1]
@@ -320,7 +473,7 @@ function block(node: Nodes, env: Env, ctx: Ctx, key: string): ReactElement[] {
         <View key={key} style={QUOTE}>
           {blocks(
             node.children,
-            { ...env, color: MUTED },
+            { ...env, color: MUTED, width: env.width - QUOTE_BORDER - QUOTE_PADDING },
             { ...ctx, italic: true },
             key,
           )}
@@ -344,10 +497,16 @@ export function buildPdfDocument(
   markdown: string,
   title: string,
   components: PdfComponents,
+  images: ExportImages = new Map(),
 ): ReactElement {
   const { Document, Page } = components
   const root = parseMarkdown(markdown)
-  const env: Env = { c: components, defs: collectDefinitions(root) }
+  const env: Env = {
+    c: components,
+    defs: collectDefinitions(root),
+    images,
+    width: CONTENT_WIDTH,
+  }
   const ctx: Ctx = { bold: false, italic: false, strike: false }
   return (
     <Document title={title}>
@@ -358,11 +517,20 @@ export function buildPdfDocument(
   )
 }
 
+/** Reads and decodes the images a PDF of `markdown` embeds. */
+export function loadPdfImages(markdown: string, source?: ImageSource): Promise<ExportImages> {
+  return loadExportImages(markdown, source, PDF_IMAGES)
+}
+
 export async function buildPdfBlob(
   markdown: string,
   title: string,
+  images?: ImageSource,
 ): Promise<Blob> {
-  const lib = await import('@react-pdf/renderer')
-  const doc = buildPdfDocument(markdown, title, lib)
+  const [lib, embedded] = await Promise.all([
+    import('@react-pdf/renderer'),
+    loadPdfImages(markdown, images),
+  ])
+  const doc = buildPdfDocument(markdown, title, lib, embedded)
   return lib.pdf(doc as ReactElement<DocumentProps>).toBlob()
 }
