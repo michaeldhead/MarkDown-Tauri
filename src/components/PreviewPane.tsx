@@ -1,28 +1,39 @@
 import { forwardRef, useEffect, useRef, useState } from 'react'
-import { renderMarkdown } from '../lib/preview'
+import { renderMarkdownWithLocalImages } from '../lib/preview'
 import { handlePreviewLinkEvent } from '../lib/links'
+import { createLocalImageStore } from '../lib/localImages'
 
 type PreviewPaneProps = {
   content: string
+  /** The open document's path; relative image links resolve against its folder. */
+  filePath: string | null
   onScroll?: (event: React.UIEvent<HTMLDivElement>) => void
   onHeadingClick?: (line: number) => void
   activeSourceLine?: number | null
+  /** Called (at most once per frame) after an image loads or fails and the page height may have changed. */
+  onLayoutChange?: () => void
 }
 
 const HEADING_TAG_RE = /^H[1-6]$/
 
 const PreviewPane = forwardRef<HTMLDivElement, PreviewPaneProps>(function PreviewPane(
-  { content, onScroll, onHeadingClick, activeSourceLine },
+  { content, filePath, onScroll, onHeadingClick, activeSourceLine, onLayoutChange },
   ref,
 ) {
   const [html, setHtml] = useState<string>('')
   const localRef = useRef<HTMLDivElement | null>(null)
+  const [imageStore] = useState(() => createLocalImageStore())
+  const onLayoutChangeRef = useRef(onLayoutChange)
+  onLayoutChangeRef.current = onLayoutChange
 
   useEffect(() => {
     let cancelled = false
-    renderMarkdown(content)
+    renderMarkdownWithLocalImages(content, filePath, imageStore)
       .then((out) => {
-        if (!cancelled) setHtml(out)
+        if (cancelled) return
+        // Revoke the blob URLs the previous render used but this one doesn't.
+        imageStore.retainOnly(out.imageUrls)
+        setHtml(out.html)
       })
       .catch((err) => {
         if (!cancelled) setHtml(`<pre>Preview error: ${String(err)}</pre>`)
@@ -30,7 +41,30 @@ const PreviewPane = forwardRef<HTMLDivElement, PreviewPaneProps>(function Previe
     return () => {
       cancelled = true
     }
-  }, [content])
+  }, [content, filePath, imageStore])
+
+  useEffect(() => () => imageStore.dispose(), [imageStore])
+
+  // Images decode after the HTML commits and change the page height, which
+  // moves every scroll-sync anchor below them. `load`/`error` don't bubble, so
+  // listen in the capture phase and let the owner re-apply its sync.
+  useEffect(() => {
+    const container = localRef.current
+    if (!container) return
+    let frame = 0
+    const onImageSettled = (e: Event) => {
+      if ((e.target as Element | null)?.tagName !== 'IMG') return
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => onLayoutChangeRef.current?.())
+    }
+    container.addEventListener('load', onImageSettled, true)
+    container.addEventListener('error', onImageSettled, true)
+    return () => {
+      container.removeEventListener('load', onImageSettled, true)
+      container.removeEventListener('error', onImageSettled, true)
+      cancelAnimationFrame(frame)
+    }
+  }, [])
 
   // Apply / move the .preview-heading-active class to the heading whose
   // source line matches the editor's active section. Re-runs when html

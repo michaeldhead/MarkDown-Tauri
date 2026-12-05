@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Loader2, X } from 'lucide-react'
-import { buildHtmlClean, buildHtmlStyled } from '../lib/export/html'
+import { buildHtmlPreview, type HtmlPreview } from '../lib/export/html'
+import { createLocalImageStore, type LocalImageStore } from '../lib/localImages'
 import { buildPlainText } from '../lib/export/plainText'
 import { deriveExportBaseName } from '../lib/export/fileName'
 import { handlePreviewLinkEvent } from '../lib/links'
@@ -22,7 +23,11 @@ type ExportPreviewPanelProps = {
   otherModalOpen: boolean
 }
 
-type Built = string | Blob
+type Built = string | Blob | HtmlPreview
+
+function isHtmlPreview(value: Built): value is HtmlPreview {
+  return typeof value === 'object' && !(value instanceof Blob)
+}
 
 const WORD_NOTE =
   'Approximate preview - actual Word formatting may differ slightly from what is shown here.'
@@ -31,6 +36,8 @@ async function build(
   format: PreviewFormat,
   content: string,
   title: string,
+  docPath: string | null,
+  images: LocalImageStore,
 ): Promise<Built> {
   switch (format) {
     case 'pdf':
@@ -38,9 +45,9 @@ async function build(
     case 'docx':
       return buildWordPreviewHtml(content, title)
     case 'html-styled':
-      return buildHtmlStyled(content, title)
+      return buildHtmlPreview(content, title, true, docPath, images)
     case 'html-clean':
-      return buildHtmlClean(content, title)
+      return buildHtmlPreview(content, title, false, docPath, images)
     case 'text':
       return buildPlainText(content)
   }
@@ -83,7 +90,12 @@ export default function ExportPreviewPanel({
   const contentRef = useRef(content)
   const filePathRef = useRef(filePath)
   const tokenRef = useRef(0)
-  const requestedRef = useRef<{ format: PreviewFormat; content: string } | null>(null)
+  const requestedRef = useRef<{
+    format: PreviewFormat
+    content: string
+    filePath: string | null
+  } | null>(null)
+  const [imageStore] = useState(() => createLocalImageStore())
   const urlRef = useRef<string | null>(null)
   const onCloseRef = useRef(onClose)
   const otherModalRef = useRef(otherModalOpen)
@@ -104,20 +116,33 @@ export default function ExportPreviewPanel({
         setShown({ format, value })
         return
       }
+      if (isHtmlPreview(value)) {
+        // Revoke blob URLs that no shown or cached page can still need.
+        imageStore.retainOnly(value.imageUrls)
+        setShown({ format, value: value.html })
+        return
+      }
       revokeUrl()
       urlRef.current = URL.createObjectURL(value)
       setShown({ format, value: urlRef.current })
     },
-    [revokeUrl],
+    [revokeUrl, imageStore],
   )
 
   const load = useCallback(
     async (format: PreviewFormat, text: string) => {
       const token = ++tokenRef.current
-      requestedRef.current = { format, content: text }
+      const docPath = filePathRef.current
+      requestedRef.current = { format, content: text, filePath: docPath }
       setError(null)
       const cached = cacheRef.current.get(format, text)
-      if (cached !== undefined) {
+      // A cached web page is only reusable for the same document while every
+      // blob URL it references is still live.
+      const cacheUsable =
+        cached !== undefined &&
+        (!isHtmlPreview(cached) ||
+          (cached.docPath === docPath && cached.imageUrls.every(imageStore.isLive)))
+      if (cached !== undefined && cacheUsable) {
         setBuilding(false)
         display(format, cached)
         return
@@ -128,8 +153,8 @@ export default function ExportPreviewPanel({
         activeRef.current !== format ||
         tokenRef.current !== token
       try {
-        const title = deriveExportBaseName(text, filePathRef.current)
-        const built = await build(format, text, title)
+        const title = deriveExportBaseName(text, docPath)
+        const built = await build(format, text, title, docPath, imageStore)
         cacheRef.current.set(format, text, built)
         if (isStale()) return
         display(format, built)
@@ -141,7 +166,7 @@ export default function ExportPreviewPanel({
         setBuilding(false)
       }
     },
-    [display],
+    [display, imageStore],
   )
 
   // Open or tab switch: show from cache or build immediately.
@@ -154,14 +179,21 @@ export default function ExportPreviewPanel({
     void load(active, contentRef.current)
   }, [active, load, revokeUrl])
 
-  // Editing: rebuild only the active tab after the debounce.
+  // Editing or switching files: rebuild only the active tab after the debounce.
   useEffect(() => {
     const req = requestedRef.current
-    if (req && req.format === activeRef.current && req.content === content) return
+    if (
+      req &&
+      req.format === activeRef.current &&
+      req.content === content &&
+      req.filePath === filePath
+    ) {
+      return
+    }
     debouncerRef.current.schedule(() => {
       void load(activeRef.current, contentRef.current)
     })
-  }, [content, load])
+  }, [content, filePath, load])
 
   useEffect(() => {
     const debouncer = debouncerRef.current
@@ -171,8 +203,9 @@ export default function ExportPreviewPanel({
       debouncer.cancel()
       revokeUrl()
       cache.clear()
+      imageStore.dispose()
     }
-  }, [revokeUrl])
+  }, [revokeUrl, imageStore])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

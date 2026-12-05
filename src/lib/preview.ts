@@ -9,6 +9,7 @@ import { defaultSchema } from 'hast-util-sanitize'
 import { visit } from 'unist-util-visit'
 import type { Root } from 'mdast'
 import type { Element, Root as HastRoot } from 'hast'
+import { resolveLocalImages, type LocalImageStore } from './localImages'
 
 // Remark plugin: stamps block-level mdast nodes with a `data-source-line`
 // attribute carrying their 1-based source line. The preview pane uses this
@@ -101,6 +102,26 @@ const processor = unified()
 export async function renderMarkdown(md: string): Promise<string> {
   const file = await processor.process(md)
   return String(file)
+}
+
+export type RenderedPreview = { html: string; imageUrls: string[] }
+
+/**
+ * `renderMarkdown` for on-screen previews: after sanitizing, images linked by a
+ * path relative to `docPath`'s folder are swapped for blob URLs from `store`
+ * (or a missing-image note). The swap must stay after rehype-sanitize, which
+ * strips `blob:` URLs. Exports keep using `renderMarkdown`, whose output keeps
+ * the original relative paths.
+ */
+export async function renderMarkdownWithLocalImages(
+  md: string,
+  docPath: string | null,
+  store: LocalImageStore,
+): Promise<RenderedPreview> {
+  store.setDocument(docPath)
+  const tree = (await processor.run(processor.parse(md))) as HastRoot
+  const imageUrls = await resolveLocalImages(tree, store)
+  return { html: processor.stringify(tree), imageUrls }
 }
 
 const STYLED_HTML_CSS = `

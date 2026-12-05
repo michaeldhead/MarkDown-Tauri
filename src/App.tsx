@@ -1525,6 +1525,21 @@ function MainWindowApp() {
     [viewMode, editorView],
   )
 
+  // Images in the preview load after its HTML commits and push the anchors
+  // below them down. Re-apply editor → preview sync so split view stays
+  // aligned. A same-value scrollTop write fires no scroll event, so clear the
+  // suppression flag ourselves when nothing moved.
+  const handlePreviewLayoutChange = useCallback(() => {
+    if (viewMode !== 'split') return
+    const view = editorView
+    const preview = previewRef.current
+    if (!view || !preview) return
+    const before = preview.scrollTop
+    isSyncingScroll.current = true
+    syncPreviewToEditorLine(preview, getEditorTopSourceLine(view))
+    if (preview.scrollTop === before) isSyncingScroll.current = false
+  }, [viewMode, editorView])
+
   // ----- Divider drag -----
   const onDividerMouseDown = useCallback(
     (e: React.MouseEvent) => {
@@ -1891,13 +1906,22 @@ function MainWindowApp() {
     () => (
       <PreviewPane
         content={content}
+        filePath={filePath}
         ref={previewRef}
         onScroll={handlePreviewScroll}
         onHeadingClick={handlePreviewHeadingClick}
         activeSourceLine={activeSourceLine}
+        onLayoutChange={handlePreviewLayoutChange}
       />
     ),
-    [content, handlePreviewScroll, handlePreviewHeadingClick, activeSourceLine],
+    [
+      content,
+      filePath,
+      handlePreviewScroll,
+      handlePreviewHeadingClick,
+      activeSourceLine,
+      handlePreviewLayoutChange,
+    ],
   )
 
   return (

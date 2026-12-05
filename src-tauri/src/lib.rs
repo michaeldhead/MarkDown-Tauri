@@ -56,6 +56,65 @@ fn write_file_bytes(
     fs::write(&path, bytes).map_err(|e| e.to_string())
 }
 
+// ----- Images linked from the open document -----
+//
+// The preview reads images that Markdown links by relative path through
+// `read_document_image`. Reads are confined to the document's folder and its
+// subfolders: the target is canonicalized (resolving `..`, symlinks and
+// junctions) and must still sit under the canonical folder. Only image
+// extensions are served, so a document can't pull in arbitrary files beside it.
+
+const DOCUMENT_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
+];
+const MAX_DOCUMENT_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
+fn resolve_document_image(
+    doc_path: &std::path::Path,
+    rel_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let folder = doc_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Document has no folder".to_string())?;
+    let folder = fs::canonicalize(folder).map_err(|_| "Document folder not found".to_string())?;
+    let rel = std::path::Path::new(rel_path);
+    if rel_path.is_empty()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err("Image path must be relative to the document".to_string());
+    }
+    let target = fs::canonicalize(folder.join(rel)).map_err(|_| "Image not found".to_string())?;
+    if !target.starts_with(&folder) {
+        return Err("Image is outside the document folder".to_string());
+    }
+    let is_image = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DOCUMENT_IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+    if !is_image || !target.is_file() {
+        return Err("Not an image file".to_string());
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+async fn read_document_image(
+    doc_path: String,
+    rel_path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let target = resolve_document_image(std::path::Path::new(&doc_path), &rel_path)?;
+    let size = fs::metadata(&target).map_err(|e| e.to_string())?.len();
+    if size > MAX_DOCUMENT_IMAGE_BYTES {
+        return Err("Image is too large".to_string());
+    }
+    let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 fn path_exists(path: String) -> bool {
     std::path::Path::new(&path).exists()
@@ -576,6 +635,7 @@ pub fn run() {
             read_file,
             write_file,
             write_file_bytes,
+            read_document_image,
             path_exists,
             open_dialog,
             save_dialog,
@@ -659,6 +719,49 @@ mod tests {
         assert!(consume_write_grant(&mut g, "old").is_err());
         g = Some("new".to_string());
         assert!(consume_write_grant(&mut g, "new").is_ok());
+    }
+
+    fn fixture_doc() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test-fixtures/relative-images/docs/guide.md")
+    }
+
+    #[test]
+    fn image_in_subfolder_resolves() {
+        let doc = fixture_doc();
+        let p = resolve_document_image(&doc, "screenshots/clerk/clerk-01a-sign-in-email.png")
+            .expect("resolves");
+        assert!(p.ends_with("clerk-01a-sign-in-email.png"));
+        let p = resolve_document_image(&doc, "screenshots/clerk/../clerk/sign in (2).png")
+            .expect("dot-dot inside the folder resolves");
+        assert!(p.ends_with("sign in (2).png"));
+    }
+
+    #[test]
+    fn image_outside_folder_is_rejected() {
+        let doc = fixture_doc();
+        // outside.png exists one level above the document folder.
+        assert!(resolve_document_image(&doc, "../outside.png").is_err());
+        assert!(resolve_document_image(&doc, "screenshots/../../outside.png").is_err());
+        let abs = fixture_doc().parent().unwrap().parent().unwrap().join("outside.png");
+        assert!(abs.exists());
+        assert!(resolve_document_image(&doc, abs.to_str().unwrap()).is_err());
+        assert!(resolve_document_image(&doc, "/outside.png").is_err());
+        assert!(resolve_document_image(&doc, "").is_err());
+    }
+
+    #[test]
+    fn missing_and_non_image_files_are_rejected() {
+        let doc = fixture_doc();
+        assert!(resolve_document_image(&doc, "screenshots/clerk/missing.png").is_err());
+        assert!(resolve_document_image(&doc, "notes.txt").is_err());
+        assert!(resolve_document_image(&doc, "guide.md").is_err());
+        assert!(resolve_document_image(&doc, "screenshots").is_err());
+    }
+
+    #[test]
+    fn document_without_folder_is_rejected() {
+        assert!(resolve_document_image(std::path::Path::new("guide.md"), "a.png").is_err());
     }
 
     fn url(s: &str) -> tauri::Url {
