@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde::Deserialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 
 #[derive(Debug, Deserialize)]
 pub struct DialogFilter {
@@ -166,6 +166,55 @@ async fn confirm_discard(app: tauri::AppHandle) -> Result<bool, String> {
         .buttons(MessageDialogButtons::OkCancel)
         .blocking_show();
     Ok(confirmed)
+}
+
+const CLOSE_SAVE_LABEL: &str = "Save All";
+const CLOSE_DISCARD_LABEL: &str = "Don't Save";
+const CLOSE_CANCEL_LABEL: &str = "Cancel";
+
+/// Body of the unsaved-changes prompt shown before closing tabs.
+fn close_tabs_message(file_names: &[String]) -> String {
+    let list = file_names
+        .iter()
+        .map(|name| format!("  \u{2022} {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let what = if file_names.len() == 1 { "this file" } else { "these files" };
+    format!(
+        "Save changes to {what} before closing?\n\n{list}\n\nYour changes will be lost if you don't save them."
+    )
+}
+
+/// Maps the clicked button to "save", "discard" or "cancel". Anything that
+/// isn't Save All or Don't Save (Esc, the title-bar X) is "cancel".
+fn close_tabs_choice(result: &MessageDialogResult) -> &'static str {
+    match result {
+        MessageDialogResult::Custom(label) if label == CLOSE_SAVE_LABEL => "save",
+        MessageDialogResult::Custom(label) if label == CLOSE_DISCARD_LABEL => "discard",
+        MessageDialogResult::Yes => "save",
+        MessageDialogResult::No => "discard",
+        _ => "cancel",
+    }
+}
+
+/// One prompt for every dirty tab a close would discard.
+#[tauri::command]
+async fn confirm_close_tabs(
+    app: tauri::AppHandle,
+    file_names: Vec<String>,
+) -> Result<String, String> {
+    let result = app
+        .dialog()
+        .message(close_tabs_message(&file_names))
+        .title("Unsaved Changes")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            CLOSE_SAVE_LABEL.to_string(),
+            CLOSE_DISCARD_LABEL.to_string(),
+            CLOSE_CANCEL_LABEL.to_string(),
+        ))
+        .blocking_show_with_result();
+    Ok(close_tabs_choice(&result).to_string())
 }
 
 #[tauri::command]
@@ -464,6 +513,45 @@ async fn show_editor_context_menu(
     Ok(())
 }
 
+// ----- Tab right-click menu -----
+//
+// Same pipe as the editor context menu: item clicks reach the frontend as
+// `menu-event` payloads with a `tab_*` ID. The frontend remembers which tab was
+// right-clicked before invoking this, so the IDs don't carry it.
+#[tauri::command]
+async fn show_tab_context_menu(
+    app: tauri::AppHandle,
+    can_close_others: bool,
+    can_close_right: bool,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+
+    let close = MenuItem::with_id(&app, "tab_close", "Close", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let close_others =
+        MenuItem::with_id(&app, "tab_close_others", "Close Others", can_close_others, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let close_right = MenuItem::with_id(
+        &app,
+        "tab_close_right",
+        "Close Tabs to the Right",
+        can_close_right,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let sep = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+    let close_all =
+        MenuItem::with_id(&app, "tab_close_all", "Close All Tabs", true, Some("Ctrl+Shift+W"))
+            .map_err(|e| e.to_string())?;
+
+    let menu = Menu::with_items(&app, &[&close, &close_others, &close_right, &sep, &close_all])
+        .map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let file_menu = Submenu::with_items(
         app,
@@ -474,6 +562,8 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &MenuItem::with_id(app, "open", "Open...", true, Some("CmdOrCtrl+O"))?,
             &MenuItem::with_id(app, "save", "Save", true, Some("CmdOrCtrl+S"))?,
             &MenuItem::with_id(app, "save_as", "Save As...", true, Some("CmdOrCtrl+Shift+S"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "close_all", "Close All Tabs", true, Some("CmdOrCtrl+Shift+W"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?,
         ],
@@ -640,6 +730,7 @@ pub fn run() {
             open_dialog,
             save_dialog,
             confirm_discard,
+            confirm_close_tabs,
             get_app_data_dir,
             take_launch_arg,
             list_snapshots,
@@ -648,6 +739,7 @@ pub fn run() {
             register_file_association,
             check_file_association,
             show_editor_context_menu,
+            show_tab_context_menu,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -683,6 +775,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_prompt_lists_every_file() {
+        let names = vec!["a.md".to_string(), "Untitled".to_string()];
+        let msg = close_tabs_message(&names);
+        assert!(msg.contains("these files"));
+        assert!(msg.contains("\u{2022} a.md"));
+        assert!(msg.contains("\u{2022} Untitled"));
+        assert!(close_tabs_message(&names[..1]).contains("this file"));
+    }
+
+    #[test]
+    fn close_prompt_buttons_map_to_choices() {
+        let custom = |s: &str| MessageDialogResult::Custom(s.to_string());
+        assert_eq!(close_tabs_choice(&custom(CLOSE_SAVE_LABEL)), "save");
+        assert_eq!(close_tabs_choice(&custom(CLOSE_DISCARD_LABEL)), "discard");
+        assert_eq!(close_tabs_choice(&custom(CLOSE_CANCEL_LABEL)), "cancel");
+        assert_eq!(close_tabs_choice(&MessageDialogResult::Cancel), "cancel");
+    }
 
     #[test]
     fn matching_path_is_consumed() {

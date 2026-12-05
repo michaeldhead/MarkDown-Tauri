@@ -25,6 +25,9 @@ describe('handleMockCommand', () => {
   it('reports the file association as registered', () => {
     expect(handleMockCommand('check_file_association')).toBe(true)
   })
+  it("answers the close-tabs prompt with Don't Save", () => {
+    expect(handleMockCommand('confirm_close_tabs')).toBe('discard')
+  })
   it('handles window commands silently', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     expect(handleMockCommand('plugin:window|set_title')).toBeNull()

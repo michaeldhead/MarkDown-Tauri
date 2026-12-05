@@ -18,6 +18,9 @@ export function handleMockCommand(cmd: string, _args?: unknown): unknown {
     case 'check_file_association':
     case 'confirm_discard':
       return true
+    // Like confirm_discard: the browser harness always answers Don't Save.
+    case 'confirm_close_tabs':
+      return 'discard'
     case 'list_snapshots':
       return []
     case 'plugin:store|load':
@@ -33,6 +36,7 @@ export function handleMockCommand(cmd: string, _args?: unknown): unknown {
     case 'write_snapshot':
     case 'register_file_association':
     case 'show_editor_context_menu':
+    case 'show_tab_context_menu':
     case 'plugin:store|set':
     case 'plugin:store|save':
       return null

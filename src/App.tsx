@@ -24,6 +24,14 @@ import { Minimize2 } from 'lucide-react'
 import PreviewWindowApp from './components/PreviewWindowApp'
 import { newTab, type Tab } from './lib/tabs'
 import {
+  removeTabs,
+  settleUnsaved,
+  tabsToClose,
+  unsavedFileNames,
+  type CloseScope,
+  type UnsavedChoice,
+} from './lib/closeTabs'
+import {
   insertBlankCodeBlock,
   insertCodeBlockWithLanguage,
   insertLinePrefix,
@@ -161,14 +169,10 @@ function MainWindowApp() {
   const updateTab = useCallback((id: string, updates: Partial<Tab>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...updates } : t)))
   }, [])
-  // setContent/setFilePath/setIsDirty shims keep the rest of the file's setter
+  // setContent/setIsDirty shims keep the rest of the file's setter
   // call sites readable while they all route through updateActiveTab.
   const setContent = useCallback(
     (value: string) => updateActiveTab({ content: value }),
-    [updateActiveTab],
-  )
-  const setFilePath = useCallback(
-    (value: string | null) => updateActiveTab({ filePath: value }),
     [updateActiveTab],
   )
   const setIsDirty = useCallback(
@@ -802,41 +806,6 @@ function MainWindowApp() {
     tabsRef.current = tabs
   }, [tabs])
 
-  const closeTab = useCallback(
-    async (id: string) => {
-      const tab = tabsRef.current.find((t) => t.id === id)
-      if (!tab) return
-      if (tab.isDirty) {
-        try {
-          const proceed = await invoke<boolean>('confirm_discard')
-          if (!proceed) return
-        } catch {
-          return
-        }
-      }
-      // Best-effort: clear this tab's per-tab draft file (if we ever wrote one).
-      if (appDataDir.current) {
-        const path = joinPath(appDataDir.current, `draft-${id}.md`)
-        void invoke('write_file', { path, content: '' }).catch(() => {})
-      }
-      setTabs((prev) => {
-        const next = prev.filter((t) => t.id !== id)
-        if (next.length === 0) {
-          const fresh = newTab()
-          setActiveTabId(fresh.id)
-          return [fresh]
-        }
-        if (activeTabIdRef.current === id) {
-          const idx = prev.findIndex((t) => t.id === id)
-          const newActive = next[Math.min(idx, next.length - 1)]
-          setActiveTabId(newActive.id)
-        }
-        return next
-      })
-    },
-    [],
-  )
-
   // ----- File operations -----
   const openFileByPath = useCallback(
     async (path: string) => {
@@ -878,41 +847,128 @@ function MainWindowApp() {
     }
   }, [openFileByPath])
 
-  const saveFileAs = useCallback(async () => {
-    try {
-      const fileName = filePath ? basename(filePath) : 'untitled.md'
-      const path = await invoke<string | null>('save_dialog', { defaultName: fileName })
-      if (!path) return
-      await invoke('write_file', { path, content })
-      setFilePath(path)
-      setIsDirty(false)
-      await addRecentFile(path)
-    } catch (err) {
-      console.error('Failed to save file as:', err)
-    }
-  }, [content, filePath, addRecentFile])
+  // Save and Save As work on a given tab, not only the active one, so Save All
+  // in the close prompt can save background tabs. Both resolve false when the
+  // dialog is cancelled or the write fails, which stops a close.
+  const saveTabAs = useCallback(
+    async (tab: Tab): Promise<boolean> => {
+      try {
+        const fileName = tab.filePath ? basename(tab.filePath) : 'untitled.md'
+        const path = await invoke<string | null>('save_dialog', { defaultName: fileName })
+        if (!path) return false
+        await invoke('write_file', { path, content: tab.content })
+        updateTab(tab.id, { filePath: path, isDirty: false })
+        await addRecentFile(path)
+        return true
+      } catch (err) {
+        console.error('Failed to save file as:', err)
+        return false
+      }
+    },
+    [addRecentFile, updateTab],
+  )
 
-  const saveFile = useCallback(async () => {
-    if (!filePath) return saveFileAs()
-    try {
-      await invoke('write_file', { path: filePath, content })
-      setIsDirty(false)
-    } catch (err) {
-      console.error('Failed to save file:', err)
-      return
-    }
-    try {
-      await invoke('write_snapshot', {
-        slug: slugFromPath(filePath),
-        filename: snapshotFilename(),
-        content,
-        maxKeep: 50,
-      })
-      setSnapshotTick((t) => t + 1)
-    } catch (err) {
-      console.warn('Snapshot write failed:', err)
-    }
-  }, [content, filePath, saveFileAs])
+  const saveTab = useCallback(
+    async (tab: Tab): Promise<boolean> => {
+      const path = tab.filePath
+      if (!path) return saveTabAs(tab)
+      try {
+        await invoke('write_file', { path, content: tab.content })
+        updateTab(tab.id, { isDirty: false })
+      } catch (err) {
+        console.error('Failed to save file:', err)
+        return false
+      }
+      try {
+        await invoke('write_snapshot', {
+          slug: slugFromPath(path),
+          filename: snapshotFilename(),
+          content: tab.content,
+          maxKeep: 50,
+        })
+        setSnapshotTick((t) => t + 1)
+      } catch (err) {
+        console.warn('Snapshot write failed:', err)
+      }
+      return true
+    },
+    [saveTabAs, updateTab],
+  )
+
+  // The active tab as of the last commit, read through refs so the callbacks
+  // below keep a stable identity.
+  const currentActiveTab = useCallback(
+    (): Tab =>
+      tabsRef.current.find((t) => t.id === activeTabIdRef.current) ?? tabsRef.current[0],
+    [],
+  )
+  const saveFileAs = useCallback(
+    () => saveTabAs(currentActiveTab()),
+    [saveTabAs, currentActiveTab],
+  )
+  const saveFile = useCallback(() => saveTab(currentActiveTab()), [saveTab, currentActiveTab])
+
+  // ----- Closing tabs -----
+  // Every close goes through here: the tab's ×, middle-click, the tab
+  // right-click menu, File > Close All Tabs, Ctrl+Shift+W and the palette.
+  // Dirty tabs get one Save All / Don't Save / Cancel prompt; see
+  // src/lib/closeTabs.ts. A second close while one is prompting is ignored.
+  const closeInFlight = useRef<boolean>(false)
+  const closeTabs = useCallback(
+    async (scope: CloseScope, targetId: string) => {
+      if (closeInFlight.current) return
+      closeInFlight.current = true
+      try {
+        const closing = tabsToClose(tabsRef.current, scope, targetId)
+        if (closing.length === 0) return
+        const proceed = await settleUnsaved(closing, {
+          prompt: (dirty) =>
+            invoke<UnsavedChoice>('confirm_close_tabs', { fileNames: unsavedFileNames(dirty) }),
+          save: saveTab,
+        })
+        if (!proceed) return
+        const ids = new Set(closing.map((t) => t.id))
+        // draft.md mirrors the active tab and is restored on launch when no
+        // saved tabs are. If the active tab is closing, clear it now so a quit
+        // within the debounce can't bring the closed text back.
+        if (ids.has(activeTabIdRef.current) && draftPath.current) {
+          if (draftTimer.current !== null) {
+            window.clearTimeout(draftTimer.current)
+            draftTimer.current = null
+          }
+          void invoke('write_file', { path: draftPath.current, content: '' }).catch((err) => {
+            console.warn('Failed to clear draft:', err)
+          })
+        }
+        // Created outside the updater so a re-run of it returns the same tab.
+        const fallback = newTab()
+        setTabs((prev) => {
+          const result = removeTabs(prev, ids, activeTabIdRef.current, fallback)
+          setActiveTabId(result.activeId)
+          return result.tabs
+        })
+      } finally {
+        closeInFlight.current = false
+      }
+    },
+    [saveTab],
+  )
+  const closeTab = useCallback((id: string) => closeTabs('tab', id), [closeTabs])
+  const closeAllTabs = useCallback(() => closeTabs('all', ''), [closeTabs])
+
+  // Tab right-click: remember the tab, then show the native menu. Its items
+  // come back as `tab_*` menu events.
+  const tabMenuTarget = useRef<string | null>(null)
+  const showTabContextMenu = useCallback((id: string) => {
+    const list = tabsRef.current
+    const idx = list.findIndex((t) => t.id === id)
+    if (idx < 0) return
+    tabMenuTarget.current = id
+    void invoke('show_tab_context_menu', {
+      canCloseOthers: list.length > 1,
+      canCloseRight: idx < list.length - 1,
+    }).catch((err) => console.error('show_tab_context_menu failed:', err))
+  }, [])
 
   const newFile = useCallback(() => {
     // Multi-tab: open a fresh Untitled tab; never disturb the current one.
@@ -1117,6 +1173,7 @@ function MainWindowApp() {
     copyMarkdown,
     editorView,
     openCodeBlockPicker,
+    closeTabs,
   })
   handlersRef.current = {
     newFile,
@@ -1133,6 +1190,7 @@ function MainWindowApp() {
     copyMarkdown,
     editorView,
     openCodeBlockPicker,
+    closeTabs,
   }
 
   useEffect(() => {
@@ -1151,6 +1209,20 @@ function MainWindowApp() {
           break
         case 'save_as':
           void h.saveFileAs()
+          break
+        case 'close_all':
+        case 'tab_close_all':
+          void h.closeTabs('all', '')
+          break
+        // Tab right-click menu: the tab is the one showTabContextMenu saved.
+        case 'tab_close':
+          if (tabMenuTarget.current) void h.closeTabs('tab', tabMenuTarget.current)
+          break
+        case 'tab_close_others':
+          if (tabMenuTarget.current) void h.closeTabs('others', tabMenuTarget.current)
+          break
+        case 'tab_close_right':
+          if (tabMenuTarget.current) void h.closeTabs('right', tabMenuTarget.current)
           break
         case 'exit':
           void getCurrentWindow().close()
@@ -1359,6 +1431,11 @@ function MainWindowApp() {
         void saveFileAs()
         return
       }
+      if (key === 'w' && e.shiftKey) {
+        e.preventDefault()
+        void closeAllTabs()
+        return
+      }
       // Formatting
       if (!view) return
       if (key === 'b' && !e.shiftKey) {
@@ -1390,6 +1467,7 @@ function MainWindowApp() {
     openFile,
     saveFile,
     saveFileAs,
+    closeAllTabs,
     paletteOpen,
     langPickerOpen,
     exportOpen,
@@ -1768,6 +1846,7 @@ function MainWindowApp() {
       { id: 'cmd-open', kind: 'command', label: 'Open File', detail: 'File', shortcut: 'Ctrl+O', action: () => void openFile() },
       { id: 'cmd-save', kind: 'command', label: 'Save', detail: 'File', shortcut: 'Ctrl+S', action: () => void saveFile() },
       { id: 'cmd-save-as', kind: 'command', label: 'Save As', detail: 'File', shortcut: 'Ctrl+Shift+S', action: () => void saveFileAs() },
+      { id: 'cmd-close-all', kind: 'command', label: 'Close All Tabs', detail: 'File', shortcut: 'Ctrl+Shift+W', action: () => void closeAllTabs() },
     )
 
     // Commands — View
@@ -1850,6 +1929,7 @@ function MainWindowApp() {
     openFile,
     saveFile,
     saveFileAs,
+    closeAllTabs,
     toggleSidebar,
     exportHtmlStyled,
     exportHtmlClean,
@@ -1957,6 +2037,7 @@ function MainWindowApp() {
         activeTabId={activeTab.id}
         onSelect={selectTab}
         onClose={closeTab}
+        onContextMenu={showTabContextMenu}
         onNewTab={newFile}
       />
       )}

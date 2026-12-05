@@ -1231,6 +1231,34 @@ Tuning after jobs 006–011. The UX reviewer judged the flow from the code inste
 
 ---
 
+## Close All Tabs (completed 2026-12-05)
+
+### What was built
+- **Close All Tabs** in File (`close_all`, `CmdOrCtrl+Shift+W`), the Command Palette (`cmd-close-all`), the Help modal, and an App `keydown` handler for Ctrl+Shift+W (like Ctrl+N/S, since WebView2 keeps focus).
+- Tab right-click menu: native popup from the new `show_tab_context_menu(can_close_others, can_close_right)` command with **Close**, **Close Others**, **Close Tabs to the Right** and **Close All Tabs**. Items arrive as `tab_*` menu events; App remembers the right-clicked tab in a ref before invoking, so the IDs don't carry it. Close Others is disabled with one tab, Close Tabs to the Right on the last tab. `TabBar` gained an `onContextMenu` prop.
+- One close path for every close, including the tab's × and middle-click: `closeTabs(scope, targetId)` in `App.tsx` over the pure helpers in `src/lib/closeTabs.ts`:
+  - `tabsToClose(tabs, 'tab' | 'others' | 'right' | 'all', targetId)`.
+  - `settleUnsaved(closing, { prompt, save })`: no dirty tab means no prompt. Otherwise ONE prompt lists every dirty tab. Cancel (or a failed prompt) closes nothing. Don't Save closes. Save All saves the dirty tabs in tab order and stops at the first cancelled or failed save, closing nothing.
+  - `removeTabs(tabs, ids, activeId, fallback)`: the active tab stays if it survives, else the nearest survivor after it, else before it. With no survivors the `fallback` (fresh Untitled) is the only tab, as when the last tab closed before. The fallback is created outside the state updater, so a re-run updater returns the same tab.
+  - A second close while one is prompting is ignored (`closeInFlight` ref).
+- Prompt: native `confirm_close_tabs(file_names)` → `"save" | "discard" | "cancel"`, a Warning dialog with `YesNoCancelCustom("Save All", "Don't Save", "Cancel")` and `blocking_show_with_result()`. Esc and the title-bar X map to cancel. Rust unit tests cover the message and the mapping.
+- Save is per tab: `saveTab(tab)` / `saveTabAs(tab)` return whether the save happened and mark *that* tab clean (by id). `saveFile` / `saveFileAs` are these applied to the active tab, read through refs, so their identity is stable.
+- Session state: the existing `[tabs, activeTabId]` effect rewrites `openFiles` / `activeFilePath`, so closed tabs don't come back. When the active tab is among those closed, `draft.md` is cleared at once (pending debounce cancelled), so quitting within the 1 s debounce can't restore the closed text as an Untitled draft.
+- Image blob URLs: the preview's and the exports' `LocalImageStore`s cache only the active document's images and call `setDocument` when it changes, which revokes every URL. Closing the active tab changes the document (to the next tab's path, or `null` for the fresh Untitled), so its URLs are released. Background tabs hold no cached images. No new code was needed.
+- Browser harness: `confirm_close_tabs` answers `'discard'` (like `confirm_discard` answering OK) and `show_tab_context_menu` is a no-op.
+
+### Deviations
+- Closing one tab with unsaved changes now shows the Save All / Don't Save / Cancel prompt naming the file, not the old OK/Cancel "Discard and continue?". It is the same path, so it gets the same prompt. Window close (`onCloseRequested`) still uses `confirm_discard`.
+- The old single close wrote an empty `draft-<tab id>.md` into app data on every close. Nothing ever wrote or read those files, so this was dropped rather than repeated for every tab of a Close All.
+- After a Save All that stops partway, the tabs already saved stay open (now clean), and nothing closes.
+- Right-clicking a tab doesn't switch to it. Close Tabs to the Right moves to the clicked tab only if the active tab was among those closed.
+
+### Lessons learned
+- `@uiw/react-codemirror` defers outside `value` changes while the user is typing (a 200 ms latch). A browser script that switches or closes tabs within 200 ms of typing sees the old text in the editor. Pause after typing in automated checks; people don't hit it.
+- On Windows, rfd returns `MessageDialogResult::Custom(<label>)` for `YesNoCancelCustom` buttons, and `Cancel` for Esc or the X. Match on the labels.
+
+---
+
 ## Backlog
 
 | ID | Item | Notes |

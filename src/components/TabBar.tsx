@@ -6,6 +6,8 @@ type TabBarProps = {
   activeTabId: string
   onSelect: (id: string) => void
   onClose: (id: string) => void
+  /** Right-click on a tab: show the Close / Close Others / Close to the Right / Close All menu. */
+  onContextMenu: (id: string) => void
   onNewTab: () => void
 }
 
@@ -14,6 +16,7 @@ export default function TabBar({
   activeTabId,
   onSelect,
   onClose,
+  onContextMenu,
   onNewTab,
 }: TabBarProps) {
   return (
@@ -44,6 +47,10 @@ export default function TabBar({
                 return
               }
               if (e.button === 0) onSelect(tab.id)
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              onContextMenu(tab.id)
             }}
             className="flex items-center"
             style={{
