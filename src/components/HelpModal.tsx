@@ -13,6 +13,7 @@ const FILE_SHORTCUTS: Shortcut[] = [
   { keys: 'Ctrl+O', label: 'Open File' },
   { keys: 'Ctrl+S', label: 'Save' },
   { keys: 'Ctrl+Shift+S', label: 'Save As' },
+  { keys: 'Ctrl+Shift+W', label: 'Close All Tabs' },
 ]
 
 const EDITING_SHORTCUTS: Shortcut[] = [
